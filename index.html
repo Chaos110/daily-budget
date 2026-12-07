@@ -206,6 +206,12 @@
   .empty p { color: var(--muted); font-size: 19px; line-height: 1.65; margin: 0 auto 20px; max-width: 34ch; }
   .empty .row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 
+  /* Sync status pill */
+  .pill { font: 700 12px/1.3 var(--mono); letter-spacing: .06em; text-transform: uppercase; border-radius: 999px; padding: 6px 11px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); cursor: pointer; }
+  .pill.ok { background: var(--neon-soft); border-color: var(--neon-line); color: var(--ink); }
+  .pill.warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn-ink); }
+  #cloudBox p { margin: 0 0 8px; }
+
   /* Tabs */
   .tabs { display: flex; gap: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 4px; width: fit-content; margin: 0 0 14px; box-shadow: var(--shadow); }
   .tabs button { border: 0; background: none; padding: 7px 20px; border-radius: 999px; font-weight: 700; cursor: pointer; }
@@ -261,6 +267,7 @@
       <div class="sub" id="asOf"></div>
     </div>
     <div style="display:flex;gap:8px">
+      <button class="pill" id="syncPill" hidden aria-label="Cloud sync status"></button>
       <button class="iconbtn" id="themeBtn">Dark mode</button>
       <button class="iconbtn" id="settingsBtn">Settings</button>
     </div>
@@ -272,6 +279,7 @@
     <p>Answer five quick questions, or load a backup file. Your data stays on this phone.</p>
     <div class="row">
       <button class="cta" id="setupBtn">Start setup</button>
+      <button class="iconbtn" id="cloudSignIn">Sign in to restore</button>
       <button class="iconbtn" id="importBtn1">Load a backup file</button>
     </div>
   </div>
@@ -393,8 +401,10 @@
   <label>Correction<small>Spends not logged as entries</small><input id="sAdj" type="number" step="0.01"></label>
   <label>Green below<small>% of the day's budget</small><input id="sGreen" type="number" step="1" min="1" max="99"></label>
   <label>Your name<input id="sName"></label>
-  <h3>Backup</h3>
-  <p>Your data lives only on this phone. Save a backup every week. You can share the file with Claude for analysis.</p>
+  <h3>Cloud sync</h3>
+  <div id="cloudBox"></div>
+  <h3>Backup file</h3>
+  <p>A file copy of all your data. Share it with Claude for analysis, or keep it as an extra copy.</p>
   <div class="actions" style="justify-content:flex-start;margin-top:0">
     <button type="button" id="exportBtn">Save backup file</button>
     <button type="button" id="importBtn2">Load a backup file</button>
@@ -616,6 +626,24 @@ function insights(state, now, key) {
   return { months, cur, prev, pace, dow, weeks, shops, biggest, cats, streak, isNowMonth };
 }
 
+/* Cloud merge: used when this phone and the cloud both changed since the last sync.
+   Entries are joined by id. Deleted ids stay deleted. On a clash, this phone wins. */
+function mergeStates(local, remote) {
+  const del = new Set([...(local.deleted || []), ...(remote.deleted || [])]);
+  const byId = new Map();
+  remote.entries.forEach(e => byId.set(e.id, e));
+  local.entries.forEach(e => byId.set(e.id, e));
+  const entries = [...byId.values()].filter(e => !del.has(e.id)).sort((a, b) => a.date.localeCompare(b.date));
+  const cats = JSON.parse(JSON.stringify(remote.cats || {}));
+  Object.entries(local.cats || {}).forEach(([n, c]) => {
+    const r = cats[n];
+    cats[n] = r ? { ...r, ...c, subs: [...new Set([...(r.subs || []), ...(c.subs || [])])] } : c;
+  });
+  const prefs = { ...(remote.prefs || {}), ...(local.prefs || {}) };
+  prefs.lastExport = Math.max((local.prefs && local.prefs.lastExport) || 0, (remote.prefs && remote.prefs.lastExport) || 0) || null;
+  return { ...local, entries, cats, prefs, months: { ...(remote.months || {}), ...(local.months || {}) }, deleted: [...del] };
+}
+
 // Accept a backup file. Checks the shape before replacing anything.
 function validateImport(obj) {
   if (!obj || typeof obj !== "object") return "This is not a backup file.";
@@ -643,10 +671,20 @@ function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display
 let state;
 try { state = JSON.parse(localStorage.getItem(KEY)); } catch { state = null; }
 if (!state || validateImport(state)) state = emptyState();
-function save() {
+// Write to this phone only.
+function persistLocal() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
   catch { toast("Could not save. Storage may be full."); }
-  if (navigator.storage && navigator.storage.persist && !save.asked) { save.asked = true; navigator.storage.persist(); }
+  if (navigator.storage && navigator.storage.persist && !persistLocal.asked) { persistLocal.asked = true; navigator.storage.persist(); }
+}
+// Every change: save on this phone, then sync to the cloud shortly after.
+function save(opts = {}) {
+  persistLocal();
+  const m = syncMeta();
+  m.seq = (m.seq || 0) + 1;
+  if (opts.force) m.force = true;
+  putSyncMeta(m);
+  scheduleSync();
 }
 
 const curKey = () => monthKey(new Date());
@@ -670,8 +708,9 @@ const K = () => compute(state, new Date(), viewKey);
 const catLabel = e => e.type === "payback" ? "Paid back to you" : e.type === "billpay" || e.type === "billsal" ? "Card bill payment" : e.type === "adjust" ? "Correction" : [e.cat || "Needs a category", e.sub].filter(Boolean).join(", ");
 
 function render() {
+  const monthsBefore = Object.keys(state.months).length;
   const ready = ensureMonth(state, curKey());
-  if (ready) save();
+  if (ready && Object.keys(state.months).length !== monthsBefore) save();
   $("welcome").hidden = ready;
   $("tabs").hidden = !ready;
   $("dash").hidden = !ready || view !== "today";
@@ -703,6 +742,8 @@ function render() {
   const ago = le ? Math.floor((Date.now() - le) / 864e5) : null;
   $("backupNote").textContent = ago === null ? "No backup saved yet. Save one in Settings." : ago >= 7 ? `Last backup ${ago} days ago. Save a new one in Settings.` : `Last backup ${ago === 0 ? "today" : ago + " days ago"}.`;
   $("backupNote").className = ago === null || ago >= 7 ? "warnline" : "";
+  if (cloudOn() && session) { $("backupNote").textContent = "Cloud sync is on. Your data is safe if you lose this phone."; $("backupNote").className = ""; }
+  else if (cloudOn()) { $("backupNote").textContent = "Cloud sync is off. Sign in from Settings to keep your data safe."; $("backupNote").className = "warnline"; }
   $("checkinBtn").hidden = !isCurrent();
 
   // Hero
@@ -963,6 +1004,7 @@ $("eSave").onclick = () => {
 $("eDelete").onclick = () => {
   if (!confirm("Delete this entry? This cannot be undone.")) return;
   state.entries = state.entries.filter(x => x.id !== editId);
+  state.deleted = [...(state.deleted || []), editId];
   save(); $("editDlg").close(); render(); toast("Entry deleted");
 };
 
@@ -1070,9 +1112,10 @@ $("sSave").onclick = () => {
   save(); $("setDlg").close(); render(); toast("Settings saved");
 };
 $("sWipe").onclick = () => {
-  if (!confirm("Erase ALL data on this phone? Save a backup first. This cannot be undone.")) return;
+  const cloud = session ? " and in your cloud copy" : "";
+  if (!confirm(`Erase ALL data on this phone${cloud}? Save a backup first. This cannot be undone.`)) return;
   if (!confirm("Last check: erase everything?")) return;
-  state = emptyState(); viewKey = curKey(); save(); $("setDlg").close(); render(); toast("All data erased");
+  state = emptyState(); viewKey = curKey(); save({ force: true }); $("setDlg").close(); render(); toast("All data erased");
 };
 
 async function exportData() {
@@ -1107,7 +1150,7 @@ $("fileIn").onchange = async () => {
   if (err) { alert(err); return; }
   if (state.entries.length && !confirm(`Replace your current ${state.entries.length} entries with the ${obj.entries.length} in this backup?`)) return;
   delete obj.summary;
-  state = obj; viewKey = curKey(); save();
+  state = obj; viewKey = curKey(); save({ force: true });
   if ($("setDlg").open) $("setDlg").close();
   render(); toast(`Loaded ${obj.entries.length} entries`);
 };
@@ -1332,11 +1375,155 @@ $("checkinBtn").onclick = () => { viewKey = curKey(); openChat(checkinConvo); };
 $("setupBtn").onclick = () => openChat(setupConvo);
 $("closeChat").onclick = closeChat;
 
+/* ===================== Cloud sync (Supabase) =====================
+   Offline first: every change is saved on the phone at once, then pushed to the cloud.
+   The publishable key is public by design. Row-level security lets each login read only its own row. */
+const CLOUD_URL = "https://wnfpyduqeuyjuoqftofz.supabase.co";
+const CLOUD_KEY = "sb_publishable_T2Lke9_wMTDYDNKZNLmjFA_Jo1GQqWV"; // public by design; RLS protects the data
+const SESSION_KEY = KEY + "-session", META_KEY = KEY + "-sync";
+let session = null;
+try { session = JSON.parse(localStorage.getItem(SESSION_KEY)); } catch {}
+const cloudOn = () => !!(CLOUD_URL && CLOUD_KEY);
+function syncMeta() { try { return JSON.parse(localStorage.getItem(META_KEY)) || {}; } catch { return {}; } }
+function putSyncMeta(m) { try { localStorage.setItem(META_KEY, JSON.stringify(m)); } catch {} }
+function putSession(s) { session = s; try { s ? localStorage.setItem(SESSION_KEY, JSON.stringify(s)) : localStorage.removeItem(SESSION_KEY); } catch {} }
+
+async function authCall(path, body) {
+  const r = await fetch(`${CLOUD_URL}/auth/v1/${path}`, { method: "POST", headers: { apikey: CLOUD_KEY, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.msg || j.error_description || j.message || `Sign-in failed (${r.status})`);
+  return j;
+}
+function takeSession(j) {
+  putSession({ access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() + (j.expires_in || 3600) * 1000, email: j.user && j.user.email, uid: j.user && j.user.id });
+}
+async function ensureToken() {
+  if (!session) throw new Error("signed-out");
+  if (Date.now() < session.expires_at - 60000) return;
+  try { takeSession(await authCall("token?grant_type=refresh_token", { refresh_token: session.refresh_token })); }
+  catch (e) { if (navigator.onLine) { putSession(null); renderCloud(); } throw e; }
+}
+async function rest(method, query, body, prefer) {
+  const headers = { apikey: CLOUD_KEY, Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" };
+  if (prefer) headers.Prefer = prefer;
+  const r = await fetch(`${CLOUD_URL}/rest/v1/budget_state?${query}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`Cloud error ${r.status}: ${text.slice(0, 120)}`);
+  return text ? JSON.parse(text) : []; // an insert with return=minimal sends an empty body
+}
+
+let syncing = false, syncTimer = null, syncErr = "";
+function scheduleSync(ms = 1500) { if (!cloudOn() || !session) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), ms); }
+async function sync(tries = 0) {
+  if (!cloudOn() || !session || syncing) return;
+  if (!navigator.onLine) { syncErr = "Offline. Changes will sync when you are back online."; renderCloud(); return; }
+  syncing = true; renderCloud();
+  let again = false;
+  try {
+    await ensureToken();
+    const m = syncMeta();
+    const seqAtStart = m.seq || 0;
+    const uid = session.uid;
+    const rows = await rest("GET", `select=data,rev&user_id=eq.${uid}`);
+    const dirty = (m.seq || 0) !== (m.pushedSeq || 0) || m.force;
+    if (!rows.length) {
+      // First sync for this login: upload what this phone has.
+      await rest("POST", "", { user_id: uid, data: state, rev: 1 }, "return=minimal");
+      m.baseRev = 1;
+    } else {
+      const srv = rows[0];
+      if (!dirty) {
+        if (srv.rev !== m.baseRev) {
+          const bad = validateImport(srv.data);
+          if (bad) throw new Error("The cloud copy looks damaged: " + bad);
+          state = srv.data; persistLocal(); m.baseRev = srv.rev; render();
+        }
+      } else {
+        const data = m.force || srv.rev === m.baseRev ? state : mergeStates(state, srv.data);
+        const upd = await rest("PATCH", `user_id=eq.${uid}&rev=eq.${srv.rev}`, { data, rev: srv.rev + 1, updated_at: new Date().toISOString() }, "return=representation");
+        if (!upd.length) { again = tries < 3; throw new Error("Another device saved at the same moment. Retrying."); }
+        if (data !== state) { state = data; persistLocal(); render(); }
+        m.baseRev = srv.rev + 1;
+      }
+    }
+    m.pushedSeq = seqAtStart; delete m.force; m.lastSync = Date.now();
+    const latest = syncMeta();
+    m.seq = latest.seq; // keep changes made while syncing
+    putSyncMeta(m);
+    syncErr = "";
+    if ((m.seq || 0) !== m.pushedSeq) again = true;
+  } catch (e) {
+    if (e.message !== "signed-out") syncErr = e.message;
+  } finally {
+    syncing = false; renderCloud();
+    if (again) setTimeout(() => sync(tries + 1), 400);
+  }
+}
+
+function ago(t) {
+  if (!t) return "never";
+  const s = Math.round((Date.now() - t) / 1000);
+  return s < 60 ? "just now" : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+}
+function renderCloud() {
+  const pill = $("syncPill"), box = $("cloudBox");
+  if (!cloudOn()) { pill.hidden = true; box.innerHTML = `<p>Cloud sync is not switched on in this copy of the app.</p>`; return; }
+  const m = syncMeta();
+  pill.hidden = false;
+  if (!session) {
+    pill.textContent = "Not synced"; pill.className = "pill warn";
+    box.innerHTML = `<p>Sign in to keep your data safe in the cloud and on every device.</p>
+      <label>Email<input id="cEmail" type="email" autocomplete="username"></label>
+      <label>Password<input id="cPass" type="password" autocomplete="current-password" minlength="8"></label>
+      <div class="actions" style="justify-content:flex-start;margin-top:8px">
+        <button type="button" class="primary" id="cIn">Sign in</button>
+        <button type="button" id="cUp">Create account</button>
+      </div><p id="cMsg" style="margin-top:8px"></p>`;
+    const go = async up => {
+      const email = $("cEmail").value.trim(), password = $("cPass").value;
+      if (!email || password.length < 8) { $("cMsg").textContent = "Enter your email and a password of 8 or more characters."; return; }
+      $("cMsg").textContent = up ? "Creating your account..." : "Signing in...";
+      try {
+        const j = up ? await authCall("signup", { email, password }) : await authCall("token?grant_type=password", { email, password });
+        if (!j.access_token) { $("cMsg").textContent = "Account created. Confirm it from the email I sent, then sign in."; return; }
+        takeSession(j);
+        const m2 = syncMeta(); m2.baseRev = 0; putSyncMeta(m2);
+        renderCloud(); toast("Signed in. Syncing..."); await sync();
+      } catch (e) { $("cMsg").textContent = e.message; }
+    };
+    $("cIn").onclick = () => go(false);
+    $("cUp").onclick = () => go(true);
+    return;
+  }
+  const pendingChanges = (m.seq || 0) !== (m.pushedSeq || 0);
+  pill.textContent = syncing ? "Syncing" : syncErr ? "Sync issue" : pendingChanges ? "Not yet synced" : "Synced";
+  pill.className = "pill " + (syncErr ? "warn" : syncing || pendingChanges ? "" : "ok");
+  box.innerHTML = `<p>Signed in as <b>${esc(session.email || "")}</b>. Last sync: ${ago(m.lastSync)}.</p>
+    ${syncErr ? `<p style="color:var(--warn-ink);font-weight:700">${esc(syncErr)}</p>` : ""}
+    <div class="actions" style="justify-content:flex-start;margin-top:0">
+      <button type="button" id="cSync">Sync now</button>
+      <button type="button" id="cOut">Sign out</button>
+    </div>`;
+  $("cSync").onclick = () => sync();
+  $("cOut").onclick = () => {
+    if (!confirm("Sign out? Your data stays on this phone, but stops syncing.")) return;
+    putSession(null); const m3 = syncMeta(); delete m3.baseRev; putSyncMeta(m3); renderCloud();
+  };
+}
+$("syncPill").onclick = () => $("settingsBtn").click();
+$("cloudSignIn").onclick = () => $("settingsBtn").click();
+addEventListener("online", () => sync());
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sync(); });
+setInterval(() => { if (document.visibilityState === "visible") sync(); }, 5 * 60000);
+setInterval(() => { if ($("setDlg").open || !$("syncPill").hidden) renderCloud(); }, 30000);
+
 /* Re-render when the day changes while the app stays open. */
 let lastDay = todayStr();
 setInterval(() => { if (todayStr() !== lastDay) { lastDay = todayStr(); viewKey = curKey(); render(); } }, 60000);
 
 render();
+renderCloud();
+sync();
 
 /* Offline support */
 if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js");

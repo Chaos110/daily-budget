@@ -1,5 +1,5 @@
 // Offline support. Bump VERSION on every release so phones pick up the new files.
-const VERSION = "v1";
+const VERSION = "v2";
 const SHELL = "budget-shell-" + VERSION;
 const FONTS = "budget-fonts";
 const FILES = ["./", "index.html", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
