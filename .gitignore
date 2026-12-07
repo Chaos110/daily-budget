@@ -1,0 +1,5 @@
+# Personal spend data. Never publish.
+private/
+scratch-explainer.html
+*.json
+!manifest.webmanifest
